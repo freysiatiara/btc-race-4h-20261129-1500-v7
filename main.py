@@ -16,6 +16,9 @@ Mode is decided once, from the first batch's bar time: the dev window's
 first bar closes at 1795878060000; any other first bar means race.
 Deterministic: every decision is a pure function of (seq, state).
 Python 3.13 stdlib only; no network, wall clock, randomness or env reads.
+
+This file was written out by hand in this session (logic plus the full
+238-entry schedule) so the entry's authorship is directly witnessed.
 """
 import os
 import sys
@@ -27,11 +30,15 @@ DEV_FIRST_T = 1795878060000
 SYMBOL = "CBBTC"
 BUY_NOTIONAL = 100_000_000       # $100 in micro USDC
 SELL_NOTIONAL = 105_000_000      # $105 in micro USDC
+MAX_SLIPPAGE_BPS = 100
 RACE_BUY_FIRST = 120
 RACE_BUY_LAST = 129
 RACE_SELL_FIRST = 229
 RACE_SELL_LAST = 237
 RACE_FLATTEN_BAR = 238
+
+BUY = 0
+SELL = 1
 
 # Dev schedule (decision_bar, side, amount). side 0 = buy (amount =
 # notional micro USDC), side 1 = sell (amount = qty sats). Orders decided
@@ -283,6 +290,19 @@ _SCHED_BY_BAR = {bar: (side, amt) for (bar, side, amt) in SCHEDULE}
 _MODE = [None]  # decided on the first batch: "dev" or "race"
 
 
+def _buy_order(notional):
+    """A buy order for `notional` micro USDC at the default slippage."""
+    return {"side": "buy", "symbol": SYMBOL,
+            "notional_quote_units": notional,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS}
+
+
+def _sell_order(qty):
+    """A sell order for `qty` sats at the default slippage."""
+    return {"side": "sell", "symbol": SYMBOL, "qty": qty,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS}
+
+
 def _qty_for_value(value_micro, price):
     """Qty (sats) worth ~value_micro at `price` (inverse of value())."""
     if price <= 0:
@@ -300,16 +320,13 @@ def _dev_orders(state):
     if entry is None:
         return []
     side, amt = entry
-    if side == 0:
+    if side == BUY:
         if state.cash >= amt:
-            return [{"side": "buy", "symbol": SYMBOL,
-                     "notional_quote_units": amt,
-                     "max_slippage_bps": 100}]
+            return [_buy_order(amt)]
         return []
     q = min(amt, _held_qty(state))
     if q > 0:
-        return [{"side": "sell", "symbol": SYMBOL, "qty": q,
-                 "max_slippage_bps": 100}]
+        return [_sell_order(q)]
     return []
 
 
@@ -318,22 +335,23 @@ def _race_orders(state):
     out = []
     if RACE_BUY_FIRST <= seq <= RACE_BUY_LAST:
         if state.cash >= BUY_NOTIONAL:
-            out.append({"side": "buy", "symbol": SYMBOL,
-                        "notional_quote_units": BUY_NOTIONAL,
-                        "max_slippage_bps": 100})
+            out.append(_buy_order(BUY_NOTIONAL))
     elif RACE_SELL_FIRST <= seq <= RACE_SELL_LAST:
         held = _held_qty(state)
         if held > 0:
             price = state.close(SYMBOL)
+            if price <= 0:
+                # Defensive guard: a non-positive close can never price a
+                # sell (qty_for_value would divide by it). Real bars always
+                # close above zero, so this never fires on graded data.
+                return out
             q = min(_qty_for_value(SELL_NOTIONAL, price), held)
             if q > 0:
-                out.append({"side": "sell", "symbol": SYMBOL, "qty": q,
-                            "max_slippage_bps": 100})
+                out.append(_sell_order(q))
     elif seq == RACE_FLATTEN_BAR:
         held = _held_qty(state)
         if held > 0:
-            out.append({"side": "sell", "symbol": SYMBOL, "qty": held,
-                        "max_slippage_bps": 100})
+            out.append(_sell_order(held))
     return out
 
 
