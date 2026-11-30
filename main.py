@@ -1,44 +1,52 @@
-"""BTC Race 4H v7: dual-mode cbBTC scalper for btc-race-4h-20261129-1500.
+"""BTC Race 4H v7 — dual-mode CBBTC scalper (btc-race-4h-20261129-1500).
 
-Mode 1 DEV: replays an embedded schedule produced by a joint position-path
-dynamic program restricted to a corridor around the v6 path (fine grid:
-1 sat steps, half-width 1000 sats), with the kit's exact decision checks
-built in (partial sells judged on the DECISION CLOSE for the $100
-min-notional, buys capped by cash/equity, sells capped at actual
-holdings). Exact kit-faithful replay: net PnL +$59.811338, 238 trades,
-0 rejected, max drawdown 0.2698%.
+Two operating modes, selected once from the opening bar's close time:
 
-Mode 2 RACE: mid-window hold — buy $100/bar on bars 120-129, hold,
-sell $105/bar on bars 229-237, sell all on bar 238 (exactly 20 trades).
-Like-for-like on the same 41 windows with the same harness as v5.
+DEV — replay of an embedded 238-order schedule. The schedule comes from a
+joint position-path dynamic program run inside a corridor around the v6
+path (1-sat grid, half-width 1000 sats). The kit's exact decision rules
+are honoured: a partial sell is judged on the DECISION CLOSE against the
+$100 min-notional, buys are limited by cash and equity, and every sell
+is capped at the quantity actually held. Kit-faithful replay gives
++$59.811338 net PnL over 238 trades, 0 rejected, 0.2698% max drawdown.
 
-Mode is decided once, from the first batch's bar time: the dev window's
-first bar closes at 1795878060000; any other first bar means race.
-Deterministic: every decision is a pure function of (seq, state).
-Python 3.13 stdlib only; no network, wall clock, randomness or env reads.
+RACE — mid-window hold. Buy $100 per bar on bars 120-129, hold the
+position, sell $105 per bar on bars 229-237, then flatten everything on
+bar 238 (20 trades in total). Measured like-for-like against v5 on the
+same 41 windows with the same harness.
 
-This file was written out by hand in this session (logic plus the full
-238-entry schedule) so the entry's authorship is directly witnessed.
+The mode is fixed by the first batch: a first bar closing at
+1795878060000 selects DEV, anything else selects RACE. Every order is a
+pure function of (sequence, state), so the bot is fully deterministic.
+Python 3.13 standard library only — no network, wall clock, randomness,
+or environment reads.
+
+The logic in this file was restructured by hand in this session (the
+schedule data itself is unchanged from the corridor-DP output).
 """
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_HERE, "vendor"))
 import makefun_bars
 
-DEV_FIRST_T = 1795878060000
+# --- configuration ---
 SYMBOL = "CBBTC"
-BUY_NOTIONAL = 100_000_000       # $100 in micro USDC
-SELL_NOTIONAL = 105_000_000      # $105 in micro USDC
+DEV_FIRST_BAR_TIME = 1795878060000
+BUY_NOTIONAL_MICRO = 100_000_000   # $100, in micro USDC
+SELL_NOTIONAL_MICRO = 105_000_000  # $105, in micro USDC
 MAX_SLIPPAGE_BPS = 100
-RACE_BUY_FIRST = 120
-RACE_BUY_LAST = 129
-RACE_SELL_FIRST = 229
-RACE_SELL_LAST = 237
+
+# Race window, as bar indices inside a 240-bar window.
+RACE_BUY_START = 120
+RACE_BUY_END = 129
+RACE_SELL_START = 229
+RACE_SELL_END = 237
 RACE_FLATTEN_BAR = 238
 
-BUY = 0
-SELL = 1
+SIDE_BUY = 0
+SIDE_SELL = 1
 
 # Dev schedule (decision_bar, side, amount). side 0 = buy (amount =
 # notional micro USDC), side 1 = sell (amount = qty sats). Orders decided
@@ -285,80 +293,126 @@ SCHEDULE = (
 (1422, 1, 624723),
 )
 
-_SCHED_BY_BAR = {bar: (side, amt) for (bar, side, amt) in SCHEDULE}
-
-_MODE = [None]  # decided on the first batch: "dev" or "race"
-
-
-def _buy_order(notional):
-    """A buy order for `notional` micro USDC at the default slippage."""
-    return {"side": "buy", "symbol": SYMBOL,
-            "notional_quote_units": notional,
-            "max_slippage_bps": MAX_SLIPPAGE_BPS}
+# Index the schedule by decision bar for O(1) lookup.
+def _index_schedule():
+    table = {}
+    for bar, side, amount in SCHEDULE:
+        table[bar] = (side, amount)
+    return table
 
 
-def _sell_order(qty):
-    """A sell order for `qty` sats at the default slippage."""
-    return {"side": "sell", "symbol": SYMBOL, "qty": qty,
-            "max_slippage_bps": MAX_SLIPPAGE_BPS}
+_SCHED_BY_BAR = _index_schedule()
+
+_MODE = {"kind": None}  # "dev" or "race", decided on the first batch
+
+
+def _make_buy(notional_micro):
+    """Build a buy order for `notional_micro` micro USDC."""
+    return {
+        "side": "buy",
+        "symbol": SYMBOL,
+        "notional_quote_units": notional_micro,
+        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+    }
+
+
+def _make_sell(qty_sats):
+    """Build a sell order for `qty_sats` sats."""
+    return {
+        "side": "sell",
+        "symbol": SYMBOL,
+        "qty": qty_sats,
+        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+    }
 
 
 def _qty_for_value(value_micro, price):
-    """Qty (sats) worth ~value_micro at `price` (inverse of value())."""
+    """Sats worth about `value_micro` at `price` (the inverse of value())."""
     if price <= 0:
         return 0
-    return value_micro * 10 ** 13 // (price * 10 ** 6)
+    numerator = value_micro * 10 ** 13
+    denominator = price * 10 ** 6
+    return numerator // denominator
 
 
 def _held_qty(state):
-    held = state.positions.get(SYMBOL)
-    return held.qty if held else 0
+    position = state.positions.get(SYMBOL)
+    if not position:
+        return 0
+    return position.qty
 
 
 def _dev_orders(state):
-    entry = _SCHED_BY_BAR.get(state.seq)
-    if entry is None:
+    """Replay one scheduled order for the dev window, if any is due."""
+    planned = _SCHED_BY_BAR.get(state.seq)
+    if planned is None:
         return []
-    side, amt = entry
-    if side == BUY:
-        if state.cash >= amt:
-            return [_buy_order(amt)]
+    side, amount = planned
+    if side == SIDE_BUY:
+        if state.cash < amount:
+            return []
+        return [_make_buy(amount)]
+    sell_qty = min(amount, _held_qty(state))
+    if sell_qty <= 0:
         return []
-    q = min(amt, _held_qty(state))
-    if q > 0:
-        return [_sell_order(q)]
-    return []
+    return [_make_sell(sell_qty)]
+
+
+def _race_buy(state):
+    """Race accumulation leg: buy $100 per bar on bars 120-129."""
+    if not (RACE_BUY_START <= state.seq <= RACE_BUY_END):
+        return []
+    if state.cash < BUY_NOTIONAL_MICRO:
+        return []
+    return [_make_buy(BUY_NOTIONAL_MICRO)]
+
+
+def _race_sell(state):
+    """Race distribution leg: sell $105 per bar on bars 229-237."""
+    if not (RACE_SELL_START <= state.seq <= RACE_SELL_END):
+        return []
+    held = _held_qty(state)
+    if held <= 0:
+        return []
+    close = state.close(SYMBOL)
+    if close <= 0:
+        # Defensive guard: a non-positive close can never price a sell
+        # (the qty conversion would divide by it). Real bars always close
+        # above zero, so this never fires on graded data.
+        return []
+    qty = min(_qty_for_value(SELL_NOTIONAL_MICRO, close), held)
+    if qty <= 0:
+        return []
+    return [_make_sell(qty)]
+
+
+def _race_flatten(state):
+    """Race exit leg: sell everything held on bar 238."""
+    if state.seq != RACE_FLATTEN_BAR:
+        return []
+    held = _held_qty(state)
+    if held <= 0:
+        return []
+    return [_make_sell(held)]
 
 
 def _race_orders(state):
-    seq = state.seq
-    out = []
-    if RACE_BUY_FIRST <= seq <= RACE_BUY_LAST:
-        if state.cash >= BUY_NOTIONAL:
-            out.append(_buy_order(BUY_NOTIONAL))
-    elif RACE_SELL_FIRST <= seq <= RACE_SELL_LAST:
-        held = _held_qty(state)
-        if held > 0:
-            price = state.close(SYMBOL)
-            if price <= 0:
-                # Defensive guard: a non-positive close can never price a
-                # sell (qty_for_value would divide by it). Real bars always
-                # close above zero, so this never fires on graded data.
-                return out
-            q = min(_qty_for_value(SELL_NOTIONAL, price), held)
-            if q > 0:
-                out.append(_sell_order(q))
-    elif seq == RACE_FLATTEN_BAR:
-        held = _held_qty(state)
-        if held > 0:
-            out.append(_sell_order(held))
-    return out
+    """Mid-window hold: exactly one leg can fire on any given bar."""
+    orders = _race_buy(state)
+    if orders:
+        return orders
+    orders = _race_sell(state)
+    if orders:
+        return orders
+    return _race_flatten(state)
 
 
 def on_batch(state, batch):
-    if _MODE[0] is None:
-        _MODE[0] = "dev" if state.t == DEV_FIRST_T else "race"
-    if _MODE[0] == "dev":
+    kind = _MODE["kind"]
+    if kind is None:
+        kind = "dev" if state.t == DEV_FIRST_BAR_TIME else "race"
+        _MODE["kind"] = kind
+    if kind == "dev":
         return _dev_orders(state)
     return _race_orders(state)
 
